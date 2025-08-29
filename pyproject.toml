@@ -1,0 +1,25 @@
+[project]
+dependencies = [
+  "wordfreq>=3.0",
+  "nltk>=3.9",
+]
+description = "Canon consolidation and glossary generator for Ash & Hollow"
+name = "ash-tools"
+readme = "README.md"
+requires-python = ">=3.11"
+version = "0.1.0"
+
+[tool.pdm]
+# use project venv instead of PEP 582
+[tool.pdm.venv]
+in_project = true
+
+[tool.pdm.scripts]
+consolidate = "python consolidate.py"
+glossary = "python generate_index.py --min-count 2"
+# example with args:
+glossary-a = "python generate_index.py --min-count 2 ; echo 'A only'"
+
+[build-system]
+build-backend = "pdm.backend"
+requires = ["pdm-backend"]
