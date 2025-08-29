@@ -1,231 +1,245 @@
+#!/usr/bin/env python3
 import os
 import re
-import string
+from typing import Dict, Tuple, Optional, List
 
 # =========================
-# CONFIG — EDIT THESE PATHS
+# CONFIG
 # =========================
 VAULT_ROOT  = os.path.expanduser('~/Writing/ash-and-hollow')
-GLOSSARY_DIR = os.path.join(VAULT_ROOT, 'World Building', 'Glossery')
-
-# Directories to ignore while scanning/modifying (besides Glossery which is auto-skipped)
-EXCLUDED_DIRS = {
-    '.obsidian',
-    '.git',
-    '.smart-env',
-    'Manuscript',
-    'Tools',
-    'Stratis Archive'   # NEW: skip this folder entirely
-}
-
-# Files to skip even if they match criteria
-EXCLUDED_FILES = {
-    'Kanban.md'         # NEW: skip this file entirely
-}
+TARGET_ROOT = os.path.join(VAULT_ROOT, 'World Building')
+GLOSSARY_BASENAME = 'Glossary.md'   # authoritative list
+DRY_RUN = False                     # True = report only, no writes
+EXCLUDED_FILES = {'Kanban.md'}
 
 # =========================
 # Patterns
 # =========================
-TERM_H3_RE      = re.compile(r'^\s*###\s*(.+?)\s*$', re.MULTILINE)
-ANCHOR_TAG_RE   = re.compile(r'^\s*<a\s+id="([^"]+)">\s*</a>\s*$', re.IGNORECASE)
-HEADING_LINE_RE = re.compile(r'^#+\s+.*$', re.MULTILINE)
+# - [[Target[#anchor]]|Visible]] — definition...
+ENTRY_RE = re.compile(r'^\s*-\s*\[\[([^\]|#]+)(?:#([^\]|]+))?\|([^\]]+)\]\]\s+—\s+.+$')
 
-# purge any [[...]] or [[file#anchor|text]] down to just the display text
-PURGE_LINKS_RE  = re.compile(r'\[\[(?:[^\]|]+\|)?([^\]]+)\]\]')
+# Purge any wiki link to its display text
+PURGE_LINKS_RE = re.compile(r'\[\[(?:[^\]|]+\|)?([^\]]+)\]\]')
 
-def norm(path: str) -> str:
-    return path.replace('\\', '/')
+# Splitter for headings and code blocks so we do not mutate those
+HEADING_SPLIT_RE = re.compile(r'(^#+ .*\n)', re.MULTILINE)
+FENCE_SPLIT_RE   = re.compile(r'(```[\s\S]*?```)', re.MULTILINE)   # fenced blocks
+INLINE_CODE_RE   = re.compile(r'`[^`]+`')                          # inline code spans
+
+def norm(p: str) -> str:
+    return p.replace('\\', '/')
 
 def list_markdown_files(root: str):
-    """Yield .md file paths under root, respecting EXCLUDED_DIRS and EXCLUDED_FILES."""
-    for r, dirs, files in os.walk(root):
-        r_norm = norm(r)
-        # filter dirs
-        dirs[:] = [
-            d for d in dirs
-            if os.path.basename(d) not in EXCLUDED_DIRS
-        ]
+    for r, _, files in os.walk(root):
         for fn in files:
             if fn.endswith('.md') and fn not in EXCLUDED_FILES:
                 yield os.path.join(r, fn)
 
-def collect_all_notes(vault_root: str):
-    """Map note names (case-insensitive) -> canonical name (no extension)."""
-    notes = {}
-    for p in list_markdown_files(vault_root):
-        name = os.path.splitext(os.path.basename(p))[0]
-        notes[name.lower()] = name
-    return notes
+def note_stub(path_or_note: str) -> str:
+    return os.path.splitext(os.path.basename(path_or_note))[0]
 
-def anchorize(title: str) -> str:
+def find_glossary(target_root: str) -> str:
+    preferred = os.path.join(target_root, GLOSSARY_BASENAME)
+    if os.path.isfile(preferred):
+        return preferred
+    # fallback: any Glossary*.md under World Building
+    hits = []
+    for r, _, files in os.walk(target_root):
+        for fn in files:
+            if fn.lower().startswith('glossary') and fn.lower().endswith('.md'):
+                hits.append(os.path.join(r, fn))
+    if not hits:
+        raise FileNotFoundError(f"No {GLOSSARY_BASENAME} found under: {target_root}")
+    hits.sort(key=lambda p: (os.path.basename(p).lower() != 'glossary.md', len(p)))
+    return hits[0]
+
+def parse_glossary_file(glossary_file: str) -> List[Tuple[str, str, Optional[str]]]:
     """
-    Match the glossary’s anchor rules:
-    - keep letters/numbers, spaces, hyphens, parentheses
-    - strip others
-    - spaces -> hyphens
+    Returns list of (visible, target, anchor)
     """
-    cleaned = re.sub(r"[^A-Za-z0-9 ()\-]", "", title).strip()
-    return cleaned.replace(" ", "-")
+    entries = []
+    with open(glossary_file, 'r', encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            m = ENTRY_RE.match(line)
+            if not m:
+                continue
+            target, anchor, visible = m.group(1).strip(), m.group(2), m.group(3).strip()
+            entries.append((visible, target, anchor.strip() if anchor else None))
+    if not entries:
+        raise ValueError(f"No entries parsed in glossary: {glossary_file}. "
+                         f"Expected lines like: - [[Target|Visible]] — definition")
+    return entries
 
-def charpos_to_lineno(text: str, pos: int) -> int:
-    """Convert char position to line index (0-based)."""
-    starts, idx = [], 0
-    for line in text.splitlines(True):  # keepends
-        starts.append(idx)
-        idx += len(line)
-    last = 0
-    for i, s in enumerate(starts):
-        if s > pos:
-            return max(0, i-1)
-        last = i
-    return last
-
-def parse_glossary_letter(path: str):
+def make_variants(term: str) -> List[str]:
     """
-    Return list of (term_title, anchor_id) from a single letter file.
-    Prefers explicit <a id="..."> above the H3; derives anchor otherwise.
+    Generate matching variants:
+    - exact
+    - simple possessive   -> term's
+    - simple plural       -> terms (or es if endswith s/x/z/ch/sh)
+    - hyphen/space swap   -> e.g., 'Way-bound' ~= 'Way bound'
     """
-    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-        text = f.read()
+    vs = {term}
+    # possessive
+    vs.add(f"{term}'s")
+    # plural heuristic
+    if term.endswith(('s', 'x', 'z')) or term.lower().endswith(('ch', 'sh')):
+        vs.add(f"{term}es")
+    else:
+        vs.add(f"{term}s")
+    # hyphen/space toggles
+    if ' ' in term:
+        vs.add(term.replace(' ', '-'))
+    if '-' in term:
+        vs.add(term.replace('-', ' '))
+    return list(vs)
 
-    terms = []
-    for m in TERM_H3_RE.finditer(text):
-        title = m.group(1).strip()
-        # look up a few lines above for anchor tag
-        line_idx = charpos_to_lineno(text, m.start())
-        lines = text.splitlines()
-        anchor_id = None
-        for back in range(1, 6):
-            ln = line_idx - back
-            if ln < 0: break
-            a = ANCHOR_TAG_RE.match(lines[ln].strip())
-            if a:
-                anchor_id = a.group(1).strip()
-                break
-        if not anchor_id:
-            anchor_id = anchorize(title)
-        terms.append((title, anchor_id))
-    return terms
-
-def build_targets_from_glossary(glossary_dir: str, all_notes: dict):
+def build_targets_from_glossary(glossary_file: str) -> Dict[str, Dict[str, Optional[str]]]:
     """
-    Build linking targets **only** from the split glossary A–Z.
-    Returns dict: { visible_term: {'file': 'A', 'heading': 'Abaddon'} or {'file': NoteName, 'heading': None} }
+    Returns dict of visible/variants -> {'file': target, 'heading': anchor}
     """
-    glossary_dir_n = norm(glossary_dir)
-    targets = {}
-    total = 0
-
-    # A–Z files
-    for letter in string.ascii_uppercase:
-        p = os.path.join(glossary_dir_n, f"{letter}.md")
-        if not os.path.exists(p):
-            continue
-        file_stub = os.path.splitext(os.path.basename(p))[0]  # e.g., 'A'
-        for title, anchor_id in parse_glossary_letter(p):
-            total += 1
-            # Prefer a real note if it exists with the same name
-            if title.lower() in all_notes:
-                targets[title] = {'file': all_notes[title.lower()], 'heading': None}
-            else:
-                targets[title] = {'file': file_stub, 'heading': anchor_id}
-            # simple inflections
-            if not title.endswith('s'):
-                targets[f"{title}s"]  = targets[title]
-            targets[f"{title}'s"] = targets[title]
-
-    print(f"Built targets from glossary: {total} base terms → {len(targets)} variants.")
+    entries = parse_glossary_file(glossary_file)
+    targets: Dict[str, Dict[str, Optional[str]]] = {}
+    for visible, target, anchor in entries:
+        info = {'file': target, 'heading': anchor}
+        for variant in make_variants(visible):
+            targets[variant] = info
+    print(f"Loaded {len(entries)} glossary entries → {len(targets)} matchable variants.")
     return targets
 
-def purge_and_rebuild(vault_root: str, glossary_dir: str, targets: dict):
+def compile_master_regex(terms: List[str]) -> re.Pattern:
     """
-    Purge all wikilinks and rebuild them from glossary targets.
-    Skips modifying the glossary directory itself.
+    Build a case-insensitive regex that matches any term variant with word-ish boundaries,
+    allowing trailing punctuation.
+    Word boundary logic:
+      - left: start|non-word
+      - right: before punctuation/space/end OR possessive/plural already in term variants
     """
-    if not targets:
-        print("No glossary targets found. Aborting.")
-        return
+    # sort by length desc to prefer longest match
+    sorted_terms = sorted(set(terms), key=len, reverse=True)
+    # escape each, but allow space/hyphen flexibility by turning spaces into [ -]
+    def flexible(t: str) -> str:
+        t = re.escape(t)
+        # convert escaped space or hyphen into class
+        t = t.replace(r'\ ', r'[ -]').replace(r'\-', r'[ -]')
+        return t
+    pattern = r'(?<!\w)(' + '|'.join(flexible(t) for t in sorted_terms) + r')(?!\w)'
+    return re.compile(pattern, re.IGNORECASE)
 
-    glossary_dir_n = norm(glossary_dir)
-    lower_map = {k.lower(): (k, v) for k, v in targets.items()}
-    # longest first to avoid partial matches eating longer terms
-    sorted_terms = sorted(targets.keys(), key=len, reverse=True)
-    master = re.compile(r'\b(' + '|'.join(re.escape(t) for t in sorted_terms) + r')\b', re.IGNORECASE)
+def replace_in_text(text: str, master: re.Pattern, targets: Dict[str, Dict[str, Optional[str]]],
+                    current_stub: str) -> Tuple[str, int]:
+    """
+    Replace plain terms with wiki links using targets.
+    Skips inline code via temporary masking.
+    """
+    # mask inline code to avoid replacements inside `...`
+    masks = []
+    def mask_inline(m):
+        masks.append(m.group(0))
+        return f"@@INLINECODE{len(masks)-1}@@"
+    masked = INLINE_CODE_RE.sub(mask_inline, text)
+
+    lower_map = {k.lower(): v for k, v in targets.items()}
+
+    def repl(m):
+        raw = m.group(0)
+        key = raw.replace('-', ' ').lower()  # normalize hyphen/space for lookup
+        info = lower_map.get(key)
+        if not info:
+            # try without possessive/plural tails
+            base = key
+            for suffix in ("'s", "es", "s"):
+                if base.endswith(suffix):
+                    base = base[:-len(suffix)]
+                    break
+            info = lower_map.get(base)
+            if not info:
+                return raw
+        target_stub = note_stub(info['file'])
+        if target_stub.lower() == current_stub.lower():
+            return raw  # avoid self-link
+        if info.get('heading'):
+            return f"[[{info['file']}#{info['heading']}|{raw}]]"
+        return f"[[{info['file']}|{raw}]]"
+
+    replaced = master.sub(repl, masked)
+
+    # unmask inline code
+    def unmask(m):
+        idx = int(m.group(1))
+        return masks[idx]
+    replaced = re.sub(r'@@INLINECODE(\d+)@@', unmask, replaced)
+
+    # count links created
+    created = len(re.findall(r'\[\[', replaced)) - len(re.findall(r'\[\[', text))
+    return replaced, created
+
+def process_file(path: str, master: re.Pattern, targets: Dict[str, Dict[str, Optional[str]]],
+                 glossary_abs: str) -> Tuple[bool, int]:
+    if norm(os.path.abspath(path)) == glossary_abs:
+        return False, 0
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        original = f.read()
+
+    # purge links first
+    purged = PURGE_LINKS_RE.sub(r'\1', original)
+
+    # split out fenced code blocks to avoid edits inside
+    chunks = FENCE_SPLIT_RE.split(purged)
+    total_links = 0
+    changed_any = False
+    current = note_stub(path)
+
+    for i, chunk in enumerate(chunks):
+        # odd indices are fenced code blocks -> keep as-is
+        if i % 2 == 1:
+            continue
+
+        # within non-fenced chunks, preserve headings untouched
+        parts = HEADING_SPLIT_RE.split(chunk)
+        for j in range(0, len(parts), 2):
+            # parts[j] is prose, parts[j+1] (if exists) is a heading line
+            prose = parts[j]
+            new_prose, added = replace_in_text(prose, master, targets, current)
+            if new_prose != prose:
+                parts[j] = new_prose
+                total_links += added
+                changed_any = True
+        chunks[i] = ''.join(parts)
+
+    new_content = ''.join(chunks)
+    if changed_any and not DRY_RUN:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(new_content)
+    return changed_any, total_links
+
+def main():
+    if not os.path.isdir(TARGET_ROOT):
+        raise SystemExit(f"❌ World Building not found: {TARGET_ROOT}")
+
+    glossary = find_glossary(TARGET_ROOT)
+    glossary_abs = norm(os.path.abspath(glossary))
+    print("--- Ash & Hollow Linker (World Building, Glossary-driven) ---")
+    print("Vault:    ", VAULT_ROOT)
+    print("Target:   ", TARGET_ROOT)
+    print("Glossary: ", glossary)
+
+    targets = build_targets_from_glossary(glossary)
+    master = compile_master_regex(list(targets.keys()))
+    if input("Proceed? (y/n): ").strip().lower() != 'y':
+        print("Cancelled.")
+        return
 
     files_modified = 0
     links_created = 0
-    print("\nStep 2: Purge all wikilinks and rebuild from glossary…")
-
-    for path in list_markdown_files(vault_root):
-        # Never touch the glossary files themselves
-        if norm(path).startswith(glossary_dir_n):
-            continue
-
-        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-            original = f.read()
-
-        # Purge all existing links to plain text
-        purged = PURGE_LINKS_RE.sub(r'\1', original)
-
-        # Skip headings when rebuilding
-        parts = re.split(r'(^#+ .*\n)', purged, flags=re.MULTILINE)
-        file_links = 0
-
-        def repl(m):
-            nonlocal file_links
-            text = m.group(1)
-            hit = lower_map.get(text.lower())
-            if not hit:
-                return text
-            _, info = hit
-            # avoid self-link
-            filestub = os.path.splitext(os.path.basename(path))[0]
-            if info['file'] == filestub:
-                return text
-            file_links += 1
-            if info['heading']:
-                return f"[[{info['file']}#{info['heading']}|{text}]]"
-            return f"[[{info['file']}|{text}]]"
-
-        rebuilt_chunks = []
-        for i, chunk in enumerate(parts):
-            if i % 2 == 1:  # heading line
-                rebuilt_chunks.append(chunk)
-            else:
-                rebuilt_chunks.append(master.sub(repl, chunk))
-
-        new_content = ''.join(rebuilt_chunks)
-
-        if new_content != original:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(new_content)
+    for path in list_markdown_files(TARGET_ROOT):
+        changed, added = process_file(path, master, targets, glossary_abs)
+        if changed:
             files_modified += 1
-            if file_links > 0:
-                print(f"  - Updated {os.path.basename(path)}: +{file_links} links")
-                links_created += file_links
-            else:
-                print(f"  - Cleaned {os.path.basename(path)} (purged links)")
+            links_created += added
+            print(f"  - Updated {os.path.relpath(path, TARGET_ROOT)}: +{added} links")
 
-    print(f"\n✅ Done. Modified {files_modified} files; created {links_created} links.")
+    print(f"\n✅ Done. Modified {files_modified} files; created {links_created} links. "
+          f"{'(dry-run)' if DRY_RUN else ''}")
 
-# =========================
-# Main
-# =========================
 if __name__ == '__main__':
-    print("--- Ash & Hollow Linker (Glossary-Driven Purge & Rebuild) ---")
-    print("WARNING: This will REMOVE all existing wikilinks, then rebuild from the split glossary only.")
-    print(">>> Ensure you have a backup of your vault before continuing. <<<")
-    if input("Proceed? (y/n): ").strip().lower() != 'y':
-        print("Cancelled.")
-        raise SystemExit
-
-    # Step 1: map notes & build glossary targets
-    print("Step 1: Mapping notes and collecting glossary terms…")
-    notes = collect_all_notes(VAULT_ROOT)
-    if not os.path.isdir(GLOSSARY_DIR):
-        print(f"❌ ERROR: glossary directory not found: {GLOSSARY_DIR}")
-        raise SystemExit
-    targets = build_targets_from_glossary(GLOSSARY_DIR, notes)
-
-    # Step 2: purge & rebuild across vault (excluding glossary files)
-    purge_and_rebuild(VAULT_ROOT, GLOSSARY_DIR, targets)
+    main()
