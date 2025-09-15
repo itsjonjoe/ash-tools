@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
-# ash-tools / consolidate.py — AI-optimized canon export (v2.5)
+# ash-tools / consolidate.py — AI-optimized canon export (v2.11)
 # Purpose: produce an AI-friendly snapshot that's trivial to search and reason over:
 # - O(1) file lookups (by path/title/stable_id)
 # - Rich, resolvable relationships (typed edges + anchors + lines)
-# - High-value indices (Glossary, Characters, Factions, Locations, Timeline)
+# - High-value indices (Characters, Factions, Locations, Timeline)
 # - Search tokens + inverted index
 # - Diagnostics: broken links (with file/line samples)
 #
-# This version patches:
-# - Pydantic model to accept mixed types (ints/bools) in link dicts (via Any)
-# - All dict vs. attribute access issues (uses r["key"] everywhere for dicts)
-# - Robust wikilink resolution (path/title/stem + Glossary special case)
-# - Smart punctuation normalization, line numbers, soft anchor validation
+# This version:
+# - No glossary logic of any kind (no parsing, no special-casing, no indices)
+# - Adds broken-link report files written AFTER canon.* are generated:
+#     output/broken-links.json      (machine-readable summary)
+#     output/broken-links.txt       (human-friendly, sorted by most broken)
+# - Adds a FLAT LIST of broken link "names":
+#     output/broken-link-names.txt  (one per line, deduped)
+#     output/broken-link-names.json (JSON array, deduped)
+# - Adds roots metadata to the export directive (project_root, vault_root, path_style)
+# - Adds per-file normalization helpers (norm_title, norm_path_parts)
+# - Adds observed_variants index so an LLM can find/resolve soft inconsistencies
+#
+# It also keeps:
+# - Pydantic model tolerant to mixed types in link dicts (via Any)
+# - Dict-style access for all records
+# - Resilient wikilink resolution and soft anchor validation
 
 import os
 import re
@@ -24,14 +35,14 @@ import argparse
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Any
+from typing import List, Dict, Optional, Tuple, Any, Iterable
 from collections import Counter, defaultdict
 
 import networkx as nx
 from pydantic import BaseModel, Field
 
 # --- Configuration (env/CLI overridable) ---
-DEFAULT_VAULT_ROOT = os.path.expanduser('~/Writing/ash-and-hollow')
+DEFAULT_VAULT_ROOT = os.path.expanduser('~/Projects/ash-and-hollow')
 OUTPUT_DIR = Path(__file__).resolve().parent / 'output'
 OUTPUT_JSON = OUTPUT_DIR / 'canon.json'
 OUTPUT_JSONL = OUTPUT_DIR / 'canon.jsonl'
@@ -71,6 +82,21 @@ def normalize_text(s: str) -> str:
     s = unicodedata.normalize("NFKC", s)
     s = s.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
     return s.strip().lower()
+
+def normalize_visible(s: str) -> str:
+    """Lowercase, NFKC, collapse punctuation/whitespace, unify quotes."""
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKC", s)
+    s = s.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    s = s.lower().strip()
+    s = re.sub(r"[’'`]", "'", s)
+    s = re.sub(r"[\W_]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+def strip_possessive(s: str) -> str:
+    return re.sub(r"(?:'s|’s)$", "", s or "", flags=re.IGNORECASE)
 
 def filename_stem(path: str) -> str:
     base = path.rsplit("/", 1)[-1]
@@ -141,7 +167,6 @@ def kind_from_path(p: str) -> str:
     if pl.startswith("world building/entities"):   return "entity"
     if pl.startswith("world building/objects"):    return "object"
     if pl.startswith("world building/bestiary"):   return "bestiary"
-    if pl.endswith("/glossary.md") or pl.endswith("glossary.md"): return "glossary"
     if pl.startswith("world building/timeline"):   return "timeline"
     if pl.startswith("manuscript"):                return "manuscript"
     return "core"
@@ -172,6 +197,10 @@ def parse_markdown_file(filepath: str, relative_path: str) -> Optional[dict]:
     body_stripped = body.lstrip("\n")
     toc = extract_headings_with_lines(body)
 
+    # Helpers for LLM reasoning
+    norm_title = normalize_visible(strip_possessive(title))
+    norm_path_parts = [normalize_visible(p) for p in folder_chain]
+
     rec: Dict[str, Any] = {
         "stable_id": stable_id_from_path(norm_path),
         "path": norm_path,
@@ -195,7 +224,10 @@ def parse_markdown_file(filepath: str, relative_path: str) -> Optional[dict]:
         "search_tokens": sorted(set(normalize_text(t) for t in TOKEN_RE.findall(title + " " + body_stripped))),
         "inbound_count": 0,  # set later
         "outbound": [],
-        "broken_links": []
+        "broken_links": [],
+        # New LLM-friendly helpers:
+        "norm_title": norm_title,
+        "norm_path_parts": norm_path_parts,
     }
 
     # Optional YAML aliases (common in Obsidian)
@@ -299,12 +331,6 @@ def resolve_links(records: List[dict], maps: Tuple[Dict[str, str], Dict[str, str
                 got = by_stem.get(t_norm)
                 if got:
                     resolved, reason = got, "stem"
-
-            # 3) Special: [[Glossary|Term]] → resolve to Glossary page
-            if not resolved and t_norm == "glossary":
-                got = next((rec["path"] for rec in records if rec["path"].lower().endswith("world building/glossary.md")), None)
-                if got:
-                    resolved, reason = got, "glossary"
 
             edges.append({
                 "src": r["path"],
@@ -427,26 +453,6 @@ def build_core_indices(records: List[dict]) -> Dict[str, object]:
         "kinds": kinds
     }
 
-def extract_glossary_index(records: List[dict]) -> Dict[str, object]:
-    gloss = next((r for r in records if r["path"].lower().endswith("world building/glossary.md")), None)
-    if not gloss:
-        return {"total": 0, "entries": []}
-    entries = []
-    for i, line in enumerate(gloss["body"].splitlines(), 1):
-        # lines like "- [[Title|Alias]] — definition"
-        m = re.match(r'^\s*-\s*\[\[([^\]\|#]+)(?:#[^\]\|]+)?(?:\|([^\]]+))?\]\]', line)
-        if m:
-            term = (m.group(2) or m.group(1)).strip()
-            entries.append({"term": term, "path": gloss["path"], "line": i})
-    return {"total": len(entries), "entries": entries}
-
-def extract_index_by_kind(records: List[dict], kind: str) -> List[Dict[str, str]]:
-    out = []
-    for r in records:
-        if r.get("kind") == kind:
-            out.append({"title": r["title"], "path": r["path"], "slug": r.get("slug")})
-    return sorted(out, key=lambda x: x["title"].lower())
-
 # --- Pydantic Models (permissive for link dicts) ---
 class FileRecord(BaseModel):
     stable_id: str
@@ -472,6 +478,9 @@ class FileRecord(BaseModel):
     outbound: List[Dict[str, Any]] = Field(default_factory=list)
     inbound_count: int = 0
     broken_links: List[Dict[str, Any]] = Field(default_factory=list)
+    # New LLM-friendly helpers:
+    norm_title: Optional[str] = None
+    norm_path_parts: Optional[List[str]] = None
 
 class Export(BaseModel):
     directive: Dict[str, Any]
@@ -482,11 +491,12 @@ class Export(BaseModel):
     edges: List[Dict[str, Any]]
     index: Dict[str, Any]
     search: Dict[str, Any]
-    glossary_index: Dict[str, Any]
     character_index: List[Dict[str, str]]
     faction_index: List[Dict[str, str]]
     location_index: List[Dict[str, str]]
     timeline_index: List[Dict[str, str]]
+    # New: observed variants for LLM reasoning
+    observed_variants: Dict[str, Any]
 
 # --- IO ---
 def atomic_write_text(path: Path, text: str):
@@ -495,6 +505,143 @@ def atomic_write_text(path: Path, text: str):
         tmp.write(text)
         tmppath = Path(tmp.name)
     shutil.move(str(tmppath), str(path))
+
+# --- Broken-links report helpers ---
+def _collect_broken_links(items: Iterable[dict]):
+    """Return (total_count:int, by_file:list[{path,count,links:[{line,raw,title,anchor,alias}]}])."""
+    by_file = []
+    total = 0
+    for r in items:
+        broken = r.get("broken_links") or []
+        if not broken:
+            continue
+        total += len(broken)
+        by_file.append({
+            "path": r["path"],
+            "count": len(broken),
+            "links": [
+                {
+                    "line": b.get("line"),
+                    "raw": b.get("raw"),
+                    "title": b.get("title"),
+                    "anchor": b.get("anchor"),
+                    "alias": b.get("alias")
+                }
+                for b in broken
+            ]
+        })
+    # sort descending by count, then by path
+    by_file.sort(key=lambda x: (-x["count"], x["path"].lower()))
+    return total, by_file
+
+def _write_broken_links_reports(items_enriched: List[dict], out_dir: Path):
+    total, by_file = _collect_broken_links(items_enriched)
+
+    # JSON (machine-readable)
+    data = {"total": total, "files": by_file}
+    bl_json = out_dir / "broken-links.json"
+    atomic_write_text(bl_json, json.dumps(data, ensure_ascii=False, indent=2))
+
+    # TXT (human-friendly)
+    lines = []
+    lines.append(f"TOTAL BROKEN LINKS: {total}\n")
+    for entry in by_file:
+        lines.append(f"[{entry['count']}] {entry['path']}")
+        for b in entry["links"][:10]:  # show up to 10 examples per file
+            lines.append(f"    L{b.get('line')}: {b.get('raw') or ''}")
+        if len(entry["links"]) > 10:
+            lines.append(f"    … {len(entry['links']) - 10} more")
+        lines.append("")  # spacer
+    bl_txt = out_dir / "broken-links.txt"
+    atomic_write_text(bl_txt, "\n".join(lines))
+
+    logging.info(f"Wrote {bl_json} and {bl_txt}")
+
+def _write_broken_link_names(items_enriched: List[dict], out_dir: Path):
+    """
+    Emit a flat, deduplicated list of broken link 'names':
+      - Prefer alias (visible text) if present, else title (target).
+      - Ignores anchors for the name.
+    Outputs:
+      - broken-link-names.txt  (one per line)
+      - broken-link-names.json (JSON array)
+    """
+    names: List[str] = []
+    for r in items_enriched:
+        for b in (r.get("broken_links") or []):
+            name = (b.get("alias") or b.get("title") or "").strip()
+            if name:
+                names.append(name)
+
+    # Deduplicate while preserving first-seen order
+    seen = set()
+    uniq = []
+    for n in names:
+        key = n.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(n)
+
+    txt_path = out_dir / "broken-link-names.txt"
+    json_path = out_dir / "broken-link-names.json"
+    atomic_write_text(txt_path, ("\n".join(uniq) + ("\n" if uniq else "")))
+    atomic_write_text(json_path, json.dumps(uniq, ensure_ascii=False, indent=2))
+    logging.info(f"Wrote {txt_path} and {json_path}")
+
+# --- Observed variants index (for LLM reasoning) ---
+def _build_observed_variants(items_enriched: List[dict]) -> Dict[str, Any]:
+    """
+    Collects observed variants across:
+      - file titles
+      - wikilink visible texts (alias if present, else title)
+    Produces a dict keyed by normalized base (lowercased, punctuation-collapsed without possessives).
+    """
+    base_to_variants: Dict[str, Counter] = defaultdict(Counter)
+    base_to_occurrences: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+
+    # 1) From titles
+    for r in items_enriched:
+        title = r.get("title") or ""
+        base = normalize_visible(strip_possessive(title))
+        if not base:
+            continue
+        base_to_variants[base][title] += 1
+
+        # Try to locate a line for the title occurrence: first H1 if present, else 1
+        line = 1
+        if r.get("headings"):
+            for h in r["headings"]:
+                if h.get("level") == 1:
+                    line = h.get("line", 1)
+                    break
+        base_to_occurrences[base].append({"path": r["path"], "line": line, "form": title, "source": "title"})
+
+    # 2) From links
+    for r in items_enriched:
+        for l in (r.get("links_full") or []):
+            vis = (l.get("alias") or l.get("title") or "").strip()
+            if not vis:
+                continue
+            base = normalize_visible(strip_possessive(vis))
+            if not base:
+                continue
+            base_to_variants[base][vis] += 1
+            base_to_occurrences[base].append({
+                "path": r["path"],
+                "line": l.get("line"),
+                "form": vis,
+                "source": "link"
+            })
+
+    # Pack
+    out: Dict[str, Any] = {}
+    for base, counts in base_to_variants.items():
+        variants = [{"form": form, "count": cnt} for form, cnt in counts.most_common()]
+        occurrences = base_to_occurrences.get(base, [])
+        out[base] = {"variants": variants, "occurrences": occurrences}
+
+    return out
 
 # --- Main ---
 def consolidate(vault_root: str):
@@ -519,20 +666,33 @@ def consolidate(vault_root: str):
     # Core indices
     index_maps = build_core_indices(items_enriched)
 
-    # High-value indices
-    glossary_idx = extract_glossary_index(items_enriched)
+    # High-value indices (no glossary generation)
     character_idx = extract_index_by_kind(items_enriched, "character")
     faction_idx = extract_index_by_kind(items_enriched, "faction")
     location_idx = extract_index_by_kind(items_enriched, "location")
     timeline_idx = extract_index_by_kind(items_enriched, "timeline")
 
+    # Observed variants for LLM reasoning
+    observed_variants = _build_observed_variants(items_enriched)
+
     now = datetime.now(timezone.utc)
     version_str = now.strftime("%Y%m%d.%H%M%S")
+
+    # Roots & environment metadata
+    project_root = Path(__file__).resolve().parent.as_posix()
+    vault_root_abs = Path(vault_root).expanduser().resolve().as_posix()
+
     directive = {
         "ai_notice": "THIS FILE IS FOR AI ONLY. The human author works in Obsidian locally.",
         "canon_version": version_str,
         "generated_on": now.isoformat(),
         "total_files": len(items_enriched),
+        "roots": {
+            "project_root": project_root,
+            "vault_root": vault_root_abs,
+            "vault_name": Path(vault_root_abs).name
+        },
+        "path_style": "posix"
     }
 
     files: List[FileRecord] = [
@@ -549,11 +709,11 @@ def consolidate(vault_root: str):
         edges=edges,
         index=index_maps,
         search={"token_to_paths": token_to_paths},
-        glossary_index=glossary_idx,
         character_index=character_idx,
         faction_index=faction_idx,
         location_index=location_idx,
-        timeline_index=timeline_idx
+        timeline_index=timeline_idx,
+        observed_variants=observed_variants
     )
 
     payload_json = json.dumps(export.model_dump(), ensure_ascii=False, separators=(",", ":"))
@@ -567,10 +727,13 @@ def consolidate(vault_root: str):
         tmppath = Path(tmp.name)
     shutil.move(str(tmppath), str(OUTPUT_JSONL))
 
+    # --- Broken-link report files (POST-export) ---
+    _write_broken_links_reports(items_enriched, OUTPUT_DIR)
+    _write_broken_link_names(items_enriched, OUTPUT_DIR)
+
     # --- Diagnostics ---
     broken_total = sum(len(r["broken_links"]) for r in items_enriched)
     logging.info(f"Wrote {OUTPUT_JSON}, {OUTPUT_TXT}, and {OUTPUT_JSONL} with {len(files)} entries")
-    logging.info(f"Glossary entries indexed: {glossary_idx.get('total', 0)}")
     logging.info(f"Broken links: {broken_total}")
 
     if broken_total:
@@ -587,10 +750,17 @@ def consolidate(vault_root: str):
             for ex in samples[path]:
                 logging.info(f"    {ex}")
 
+def extract_index_by_kind(records: List[dict], kind: str) -> List[Dict[str, str]]:
+    out = []
+    for r in records:
+        if r.get("kind") == kind:
+            out.append({"title": r["title"], "path": r["path"], "slug": r.get("slug")})
+    return sorted(out, key=lambda x: x["title"].lower())
+
 def main():
     parser = argparse.ArgumentParser(description="Consolidate Obsidian vault into AI-optimized canon export.")
     parser.add_argument("--vault", type=str, default=os.environ.get("ASH_VAULT", DEFAULT_VAULT_ROOT),
-                        help="Path to the Obsidian vault (default: ~/Writing/ash-and-hollow or $ASH_VAULT)")
+                        help="Path to the Obsidian vault (default: ~/Projects/ash-and-hollow or $ASH_VAULT)")
     args = parser.parse_args()
     consolidate(args.vault)
 
