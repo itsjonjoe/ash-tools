@@ -43,7 +43,8 @@ from pydantic import BaseModel, Field
 
 # --- Configuration (env/CLI overridable) ---
 DEFAULT_VAULT_ROOT = os.path.expanduser('~/Projects/ash-and-hollow')
-OUTPUT_DIR = Path(__file__).resolve().parent / 'output'
+OUTPUT_DIR = (Path(__file__).resolve().parent / '../ash-and-hollow/output').resolve()
+OUTPUT_DIR_LOCAL = (Path(__file__).resolve().parent / 'output').resolve()
 OUTPUT_JSON = OUTPUT_DIR / 'canon.json'
 OUTPUT_JSONL = OUTPUT_DIR / 'canon.jsonl'
 OUTPUT_TXT = OUTPUT_DIR / 'canon.txt'  # identical to canon.json
@@ -646,6 +647,7 @@ def _build_observed_variants(items_enriched: List[dict]) -> Dict[str, Any]:
 # --- Main ---
 def consolidate(vault_root: str):
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR_LOCAL.mkdir(parents=True, exist_ok=True)
     files_to_process = discover_files(vault_root)
 
     items_raw: List[dict] = []
@@ -717,38 +719,29 @@ def consolidate(vault_root: str):
     )
 
     payload_json = json.dumps(export.model_dump(), ensure_ascii=False, separators=(",", ":"))
-    atomic_write_text(OUTPUT_JSON, payload_json)
-    atomic_write_text(OUTPUT_TXT, payload_json)
+    
+    # Write canon.json to local output directory only
+    atomic_write_text(OUTPUT_DIR_LOCAL / 'canon.json', payload_json)
 
-    OUTPUT_JSONL.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", delete=False, dir=OUTPUT_JSONL.parent, encoding="utf-8") as tmp:
-        for rec in files:
-            tmp.write(json.dumps(rec.model_dump(), ensure_ascii=False) + "\n")
-        tmppath = Path(tmp.name)
-    shutil.move(str(tmppath), str(OUTPUT_JSONL))
-
-    # --- Broken-link report files (POST-export) ---
-    _write_broken_links_reports(items_enriched, OUTPUT_DIR)
-    _write_broken_link_names(items_enriched, OUTPUT_DIR)
+    # --- Broken-link report (TXT only) ---
+    total, by_file = _collect_broken_links(items_enriched)
+    lines = []
+    lines.append(f"TOTAL BROKEN LINKS: {total}\n")
+    for entry in by_file:
+        lines.append(f"[{entry['count']}] {entry['path']}")
+        for b in entry["links"][:10]:
+            lines.append(f"    L{b.get('line')}: {b.get('raw') or ''}")
+        if len(entry["links"]) > 10:
+            lines.append(f"    … {len(entry['links']) - 10} more")
+        lines.append("")
+    
+    bl_txt_local = OUTPUT_DIR_LOCAL / "broken-links.txt"
+    atomic_write_text(bl_txt_local, "\n".join(lines))
 
     # --- Diagnostics ---
     broken_total = sum(len(r["broken_links"]) for r in items_enriched)
-    logging.info(f"Wrote {OUTPUT_JSON}, {OUTPUT_TXT}, and {OUTPUT_JSONL} with {len(files)} entries")
+    logging.info(f"Wrote {bl_txt_local} and {OUTPUT_DIR_LOCAL / 'canon.json'}")
     logging.info(f"Broken links: {broken_total}")
-
-    if broken_total:
-        by_src = defaultdict(int)
-        samples = defaultdict(list)
-        for r in items_enriched:
-            if r["broken_links"]:
-                by_src[r["path"]] += len(r["broken_links"])
-                for b in r["broken_links"][:5]:
-                    samples[r["path"]].append(f"L{b.get('line')}: {b.get('raw')}")
-        logging.info("Top files with broken links (up to 15):")
-        for path, count in Counter(by_src).most_common(15):
-            logging.info(f"[{count:4d}] {path}")
-            for ex in samples[path]:
-                logging.info(f"    {ex}")
 
 def extract_index_by_kind(records: List[dict], kind: str) -> List[Dict[str, str]]:
     out = []
