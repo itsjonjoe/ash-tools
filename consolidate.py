@@ -256,7 +256,11 @@ def discover_files(vault_root: str) -> List[str]:
         filenames.sort()
         for fn in filenames:
             if fn.endswith(".md") and fn not in EXCLUDED_FILES:
-                files.append(os.path.join(root, fn))
+                filepath = os.path.join(root, fn)
+                # Only include files from "The Bible" folder
+                rel_path = os.path.relpath(filepath, vault_root)
+                if rel_path.startswith("The Bible"):
+                    files.append(filepath)
     return files
 
 # --- Graph & Indices ---
