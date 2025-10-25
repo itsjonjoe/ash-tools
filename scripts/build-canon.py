@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field
 # --- Configuration (env/CLI overridable) ---
 DEFAULT_VAULT_ROOT = os.path.expanduser('~/Projects/ash-and-hollow')
 OUTPUT_DIR = (Path(__file__).resolve().parent / '../ash-and-hollow/output').resolve()
-OUTPUT_DIR_LOCAL = (Path(__file__).resolve().parent / 'output').resolve()
+OUTPUT_DIR_LOCAL = (Path(__file__).resolve().parent.parent / 'output').resolve()
 OUTPUT_JSON = OUTPUT_DIR / 'canon.json'
 OUTPUT_JSONL = OUTPUT_DIR / 'canon.jsonl'
 OUTPUT_TXT = OUTPUT_DIR / 'canon.txt'  # identical to canon.json
@@ -650,7 +650,6 @@ def _build_observed_variants(items_enriched: List[dict]) -> Dict[str, Any]:
 
 # --- Main ---
 def consolidate(vault_root: str):
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR_LOCAL.mkdir(parents=True, exist_ok=True)
     files_to_process = discover_files(vault_root)
 
@@ -727,6 +726,10 @@ def consolidate(vault_root: str):
     # Write canon.json to local output directory only
     atomic_write_text(OUTPUT_DIR_LOCAL / 'canon.json', payload_json)
 
+    # Write canon.txt (same content as canon.json, for convenience)
+    canon_txt_path = OUTPUT_DIR_LOCAL / "canon.txt"
+    atomic_write_text(canon_txt_path, payload_json)
+
     # --- Broken-link report (TXT only) ---
     total, by_file = _collect_broken_links(items_enriched)
     lines = []
@@ -744,7 +747,7 @@ def consolidate(vault_root: str):
 
     # --- Diagnostics ---
     broken_total = sum(len(r["broken_links"]) for r in items_enriched)
-    logging.info(f"Wrote {bl_txt_local} and {OUTPUT_DIR_LOCAL / 'canon.json'}")
+    logging.info(f"Wrote {OUTPUT_DIR_LOCAL / 'canon.json'}, {canon_txt_path}, and {bl_txt_local}")
     logging.info(f"Broken links: {broken_total}")
 
 def extract_index_by_kind(records: List[dict], kind: str) -> List[Dict[str, str]]:
