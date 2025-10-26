@@ -9,6 +9,7 @@ import argparse
 from pathlib import Path
 from typing import List, Dict, Any
 import re
+from datetime import datetime
 
 def extract_title_from_content(content: str, filename: str) -> str:
     """Extract title from markdown content or use filename as fallback."""
@@ -92,6 +93,17 @@ def merge_folder(folder_path: str, output_filename: str):
     output_dir = Path(__file__).parent.parent / 'output'
     output_dir.mkdir(exist_ok=True)
     
+    # Clear existing files that match this script's output pattern
+    print(f"Clearing existing {output_filename} files in {output_dir}")
+    base_name = output_filename.replace('.txt', '') if output_filename.endswith('.txt') else output_filename
+    for file_path in output_dir.iterdir():
+        if file_path.is_file() and file_path.name.startswith(f"{base_name}_") and file_path.name.endswith('.txt'):
+            try:
+                file_path.unlink()
+                print(f"Deleted: {file_path.name}")
+            except Exception as e:
+                print(f"Warning: Could not delete {file_path.name}: {e}")
+    
     # Find all markdown files
     md_files = list(folder.rglob('*.md'))
     
@@ -151,10 +163,17 @@ def merge_folder(folder_path: str, output_filename: str):
         output_lines.append("---")
         output_lines.append("")
     
-    # Write output file to output directory
-    output_path = output_dir / output_filename
-    if not output_path.suffix:
-        output_path = output_path.with_suffix('.txt')
+    # Generate timestamped filename
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    
+    # Write output file to output directory with timestamp
+    if output_filename.endswith('.txt'):
+        base_name = output_filename[:-4]  # Remove .txt extension
+        timestamped_filename = f"{base_name}_{timestamp_str}.txt"
+    else:
+        timestamped_filename = f"{output_filename}_{timestamp_str}.txt"
+    
+    output_path = output_dir / timestamped_filename
     
     try:
         with open(output_path, 'w', encoding='utf-8') as f:

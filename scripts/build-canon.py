@@ -651,6 +651,17 @@ def _build_observed_variants(items_enriched: List[dict]) -> Dict[str, Any]:
 # --- Main ---
 def consolidate(vault_root: str):
     OUTPUT_DIR_LOCAL.mkdir(parents=True, exist_ok=True)
+    
+    # Clear existing canon files in output directory
+    logging.info(f"Clearing existing canon files in {OUTPUT_DIR_LOCAL}")
+    for file_path in OUTPUT_DIR_LOCAL.iterdir():
+        if file_path.is_file() and (file_path.name.startswith('canon_') or file_path.name == 'broken-links.txt'):
+            try:
+                file_path.unlink()
+                logging.info(f"Deleted: {file_path.name}")
+            except Exception as e:
+                logging.warning(f"Could not delete {file_path.name}: {e}")
+    
     files_to_process = discover_files(vault_root)
 
     items_raw: List[dict] = []
@@ -682,6 +693,7 @@ def consolidate(vault_root: str):
 
     now = datetime.now(timezone.utc)
     version_str = now.strftime("%Y%m%d.%H%M%S")
+    timestamp_str = now.strftime("%Y%m%d_%H%M%S")
 
     # Roots & environment metadata
     project_root = Path(__file__).resolve().parent.as_posix()
@@ -723,11 +735,12 @@ def consolidate(vault_root: str):
 
     payload_json = json.dumps(export.model_dump(), ensure_ascii=False, separators=(",", ":"))
     
-    # Write canon.json to local output directory only
-    atomic_write_text(OUTPUT_DIR_LOCAL / 'canon.json', payload_json)
+    # Write canon.json to local output directory with timestamp
+    canon_json_path = OUTPUT_DIR_LOCAL / f'canon_{timestamp_str}.json'
+    atomic_write_text(canon_json_path, payload_json)
 
-    # Write canon.txt (same content as canon.json, for convenience)
-    canon_txt_path = OUTPUT_DIR_LOCAL / "canon.txt"
+    # Write canon.txt (same content as canon.json, for convenience) with timestamp
+    canon_txt_path = OUTPUT_DIR_LOCAL / f"canon_{timestamp_str}.txt"
     atomic_write_text(canon_txt_path, payload_json)
 
     # --- Broken-link report (TXT only) ---
@@ -747,7 +760,7 @@ def consolidate(vault_root: str):
 
     # --- Diagnostics ---
     broken_total = sum(len(r["broken_links"]) for r in items_enriched)
-    logging.info(f"Wrote {OUTPUT_DIR_LOCAL / 'canon.json'}, {canon_txt_path}, and {bl_txt_local}")
+    logging.info(f"Wrote {canon_json_path}, {canon_txt_path}, and {bl_txt_local}")
     logging.info(f"Broken links: {broken_total}")
 
 def extract_index_by_kind(records: List[dict], kind: str) -> List[Dict[str, str]]:

@@ -18,7 +18,13 @@ def run_script(script_path: Path, args: list = None, description: str = ""):
     print(f"{'='*60}")
     
     try:
-        cmd = [sys.executable, str(script_path)]
+        # Use virtual environment Python if available
+        venv_python = Path(__file__).parent / 'venv' / 'bin' / 'python'
+        if venv_python.exists():
+            cmd = [str(venv_python), str(script_path)]
+        else:
+            cmd = [sys.executable, str(script_path)]
+        
         if args:
             cmd.extend(args)
         
